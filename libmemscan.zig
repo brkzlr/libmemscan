@@ -106,6 +106,7 @@ pub const LmStatus = enum(c_int) {
     POINTER_MAP_WRITE_FAILED = 34,
     POINTER_MAP_END = 35,
     OPTION_REQUIRES_RESET = 36,
+    TOO_MANY_REGIONS = 37,
 };
 
 pub const LmDataType = enum(c_int) {
@@ -254,6 +255,7 @@ fn statusFrom(err: anyerror) LmStatus {
         error.ReadFailed => .READ_FAILED,
         error.WriteFailed => .WRITE_FAILED,
         error.RegionEnumFailed => .REGION_ENUM_FAILED,
+        error.TooManyRegions => .TOO_MANY_REGIONS,
         error.OutOfMemory => .OUT_OF_MEMORY,
         error.InvalidMapData => .INVALID_POINTER_MAP_DATA,
         error.InvalidMapFormat => .INVALID_POINTER_MAP_FORMAT,
@@ -368,6 +370,7 @@ pub export fn lm_status_name(status_code: c_int) [*:0]const u8 {
         @backingInt(LmStatus.POINTER_MAP_WRITE_FAILED) => "POINTER_MAP_WRITE_FAILED",
         @backingInt(LmStatus.POINTER_MAP_END) => "POINTER_MAP_END",
         @backingInt(LmStatus.OPTION_REQUIRES_RESET) => "OPTION_REQUIRES_RESET",
+        @backingInt(LmStatus.TOO_MANY_REGIONS) => "TOO_MANY_REGIONS",
         else => "INVALID_STATUS",
     };
 }

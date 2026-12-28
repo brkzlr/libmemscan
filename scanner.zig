@@ -132,7 +132,6 @@ pub const Scanner = struct {
     regions: []Region = &.{},
     matches: ?MatchesArray = null,
     undo_file: ?std.Io.File = null,
-    undo_path: ?[]u8 = null,
     undo_available: bool = false,
     num_matches: usize = 0,
     scan_progress: f64 = 0,
@@ -168,10 +167,9 @@ pub const Scanner = struct {
     pub fn attach(self: *Scanner, pid: std.posix.pid_t) ScannerError!void {
         if (self.process_handle != null) return ScannerError.AlreadyAttached;
 
-        var handle = try ProcessHandle.attach(self.io, pid);
-        errdefer handle.deinit();
+        self.process_handle = try ProcessHandle.attach(self.io, pid);
+        errdefer self.detach();
 
-        self.process_handle = handle;
         self.target_pid = pid;
         self.fresh_session = true;
         try self.reloadRegions();
@@ -374,6 +372,7 @@ pub const Scanner = struct {
     }
 
     pub fn scan(self: *Scanner, match_type: ScanMatchType, user_values: []const UserValue) ScannerError!void {
+        self.setStopFlag(false);
         if (self.matches == null or self.num_matches == 0) {
             self.clearUndoHistory();
             // MATCHUPDATE on a fresh session has nothing to refresh.
@@ -399,7 +398,6 @@ pub const Scanner = struct {
                     _ = try self.prepareScan(match_type, user_values);
                     self.resetMatches();
                     self.scan_progress = 1.0;
-                    @atomicStore(bool, &self.stop_flag, false, .monotonic);
                     self.fresh_session = false;
                     return;
                 },
@@ -414,6 +412,7 @@ pub const Scanner = struct {
     }
 
     pub fn snapshot(self: *Scanner) ScannerError!void {
+        self.setStopFlag(false);
         if (!self.fresh_session) return ScannerError.SnapshotRequiresReset;
         self.clearUndoHistory();
         try self.initialScan(.MATCHANY, &.{});
@@ -430,6 +429,7 @@ pub const Scanner = struct {
         output_map_path: []const u8,
         options: pointerscan.PointerScanOptions,
     ) ScannerError!u64 {
+        self.setStopFlag(false);
         if (self.process_handle == null) return ScannerError.NotAttached;
         if (self.regions.len == 0) return ScannerError.NoRegions;
         const handle = &self.process_handle.?;
@@ -452,7 +452,6 @@ pub const Scanner = struct {
 
         self.scan_progress = 0;
         self.resolve_progress = 0;
-        @atomicStore(bool, &self.stop_flag, false, .monotonic);
         if (valid_pointer_values.len() != 0) {
             const buffer = self.allocator.alloc(u8, max_read_size) catch return ScannerError.OutOfMemory;
             defer self.allocator.free(buffer);
@@ -669,7 +668,6 @@ pub const Scanner = struct {
 
         self.num_matches = 0;
         self.scan_progress = 0;
-        @atomicStore(bool, &self.stop_flag, false, .monotonic);
 
         const total_bytes = totalRegionBytes(self.regions);
         var processed_bytes: usize = 0;
@@ -777,7 +775,6 @@ pub const Scanner = struct {
 
         self.num_matches = 0;
         self.scan_progress = 0;
-        @atomicStore(bool, &self.stop_flag, false, .monotonic);
 
         var new_matches = try MatchesArray.init(self.allocator, old_matches.max_needed_bytes, old_matches.stride);
         errdefer new_matches.deinit();
@@ -833,7 +830,6 @@ pub const Scanner = struct {
 
         self.num_matches = 0;
         self.scan_progress = 0;
-        @atomicStore(bool, &self.stop_flag, false, .monotonic);
 
         var new_matches = try MatchesArray.init(self.allocator, old_matches.max_needed_bytes, old_matches.stride);
         errdefer new_matches.deinit();
@@ -888,7 +884,6 @@ pub const Scanner = struct {
 
         self.num_matches = 0;
         self.scan_progress = 0;
-        @atomicStore(bool, &self.stop_flag, false, .monotonic);
 
         var new_matches = try MatchesArray.init(self.allocator, old_matches.max_needed_bytes, old_matches.stride);
         errdefer new_matches.deinit();
@@ -947,7 +942,6 @@ pub const Scanner = struct {
 
         self.num_matches = 0;
         self.scan_progress = 0;
-        @atomicStore(bool, &self.stop_flag, false, .monotonic);
 
         var new_matches = try MatchesArray.init(self.allocator, old_matches.max_needed_bytes, old_matches.stride);
         errdefer new_matches.deinit();
@@ -1004,7 +998,6 @@ pub const Scanner = struct {
 
         self.num_matches = 0;
         self.scan_progress = 0;
-        @atomicStore(bool, &self.stop_flag, false, .monotonic);
 
         var new_matches = try MatchesArray.init(self.allocator, old_matches.max_needed_bytes, old_matches.stride);
         errdefer new_matches.deinit();
@@ -1067,7 +1060,6 @@ pub const Scanner = struct {
 
         self.num_matches = 0;
         self.scan_progress = 0;
-        @atomicStore(bool, &self.stop_flag, false, .monotonic);
 
         var new_matches = try MatchesArray.init(self.allocator, old_matches.max_needed_bytes, old_matches.stride);
         errdefer new_matches.deinit();
@@ -1110,7 +1102,6 @@ pub const Scanner = struct {
 
         self.num_matches = 0;
         self.scan_progress = 0;
-        @atomicStore(bool, &self.stop_flag, false, .monotonic);
 
         var new_matches = try MatchesArray.init(self.allocator, old_matches.max_needed_bytes, old_matches.stride);
         errdefer new_matches.deinit();
@@ -1156,7 +1147,6 @@ pub const Scanner = struct {
         const total_matches = matches.matchCount();
 
         self.scan_progress = 0;
-        @atomicStore(bool, &self.stop_flag, false, .monotonic);
 
         var cache = MemoryCache{};
         var processed: usize = 0;
@@ -1943,29 +1933,27 @@ pub const Scanner = struct {
             };
             defer self.allocator.free(cache_dir);
 
-            std.Io.Dir.createDirPath(.cwd(), self.io, cache_dir) catch return ScannerError.UndoIoFailed;
-            const undo_path = std.Io.Dir.path.join(self.allocator, &.{ cache_dir, "libmemscan-undo.bin" }) catch return ScannerError.OutOfMemory;
-            errdefer self.allocator.free(undo_path);
-
-            self.undo_file = std.Io.Dir.createFileAbsolute(self.io, undo_path, .{
-                .read = true,
-                .truncate = true,
-            }) catch return ScannerError.UndoIoFailed;
-            self.undo_path = undo_path;
+            const dir = std.Io.Dir.createDirPathOpen(.cwd(), self.io, cache_dir, .{}) catch return ScannerError.UndoIoFailed;
+            defer dir.close(self.io);
+            self.undo_file = try createUndoFile(self.io, dir);
         }
 
         return &self.undo_file.?;
+    }
+
+    fn createUndoFile(io: std.Io, dir: std.Io.Dir) ScannerError!std.Io.File {
+        const name = "libmemscan-undo.bin";
+        const file = dir.createFile(io, name, .{ .read = true, .truncate = true }) catch return ScannerError.UndoIoFailed;
+        // The open file keeps working without its name.
+        // This way every scanner gets its own file and nothing is left behind if we get killed.
+        dir.deleteFile(io, name) catch {};
+        return file;
     }
 
     fn closeUndoFile(self: *Scanner) void {
         if (self.undo_file) |file| {
             file.close(self.io);
             self.undo_file = null;
-        }
-        if (self.undo_path) |path| {
-            std.Io.Dir.deleteFileAbsolute(self.io, path) catch {};
-            self.allocator.free(path);
-            self.undo_path = null;
         }
     }
 
@@ -3369,6 +3357,89 @@ test "snapshot: requires a fresh reset state" {
     try std.testing.expectEqual(0, scanner.matchCount());
     try std.testing.expectEqual(0, scanner.scan_progress);
     try std.testing.expect(!@atomicLoad(bool, &scanner.stop_flag, .monotonic));
+}
+
+test "attach: too many regions leaves the scanner detached" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const name: [250]u8 = @splat('a');
+    const file = try tmp.dir.createFile(std.testing.io, &name, .{ .read = true });
+    defer file.close(std.testing.io);
+
+    // Mappings of the same page never merge, so every one of them is a line of more than 300 bytes.
+    const page = std.heap.pageSize();
+    const count = 40_000;
+    const reserved = try std.posix.mmap(null, count * page, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    var mapped = true;
+    defer if (mapped) std.posix.munmap(reserved);
+    for (0..count) |i| {
+        const address: [*]align(std.heap.page_size_min) u8 = @alignCast(reserved.ptr + i * page);
+        _ = try std.posix.mmap(address, page, .{ .READ = true }, .{ .TYPE = .PRIVATE, .FIXED = true }, file.handle, 0);
+    }
+
+    var scanner = Scanner.init(std.testing.allocator, std.testing.io);
+    defer scanner.deinit();
+    const pid = std.c.getpid();
+    scanner.attach(pid) catch |err| switch (err) {
+        ScannerError.AttachFailed => return error.SkipZigTest,
+        else => try std.testing.expectEqual(ScannerError.TooManyRegions, err),
+    };
+    try std.testing.expect(scanner.process_handle == null);
+    try std.testing.expect(scanner.target_pid == null);
+
+    std.posix.munmap(reserved);
+    mapped = false;
+    try scanner.attach(pid);
+    try std.testing.expect(scanner.regionCount() != 0);
+}
+
+test "setStopFlag: a stop during a scan's preparation isn't lost, one after a scan is" {
+    const allocator = std.testing.allocator;
+    var memory: [64]u8 = @splat(7);
+
+    var scanner = Scanner.init(allocator, std.testing.io);
+    defer scanner.deinit();
+    try attachScannerToTestMemory(&scanner, allocator, &memory);
+    try scanner.setDataType(.INTEGER8);
+
+    scanner.setStopFlag(true);
+    try scanner.initialScan(.MATCHANY, &.{});
+    try std.testing.expectEqual(0, scanner.matchCount());
+
+    try scanner.snapshot();
+    try std.testing.expectEqual(memory.len, scanner.matchCount());
+
+    scanner.setStopFlag(true);
+    try scanner.rescanMatches(.MATCHANY, &.{});
+    try std.testing.expectEqual(0, scanner.matchCount());
+}
+
+test "createUndoFile: scanners don't share their undo data" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var scanners: [2]Scanner = @splat(Scanner.init(allocator, std.testing.io));
+    defer for (&scanners) |*scanner| scanner.deinit();
+
+    for (&scanners, 0..) |*scanner, i| {
+        scanner.undo_file = try Scanner.createUndoFile(scanner.io, tmp.dir);
+        scanner.matches = try MatchesArray.init(allocator, 256, 1);
+        try scanner.matches.?.append(0x7100 + i, 0x11, .{ .u8b = true });
+        scanner.num_matches = 1;
+        scanner.options.scan_data_type = .INTEGER8;
+        try scanner.saveCurrentMatchesForUndo();
+    }
+
+    var files = tmp.dir.iterate();
+    try std.testing.expect(try files.next(std.testing.io) == null);
+
+    for (&scanners, 0..) |*scanner, i| {
+        try scanner.undoLastScan();
+        try std.testing.expectEqual(0x7100 + i, (try scanner.matchAt(0)).address);
+    }
 }
 
 test "rescanMatches: shrinks integer matches and stores current values" {

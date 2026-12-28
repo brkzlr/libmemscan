@@ -75,6 +75,7 @@ pub const ProcessError = error{
     ReadFailed,
     WriteFailed,
     RegionEnumFailed,
+    TooManyRegions,
 };
 
 const PlatformBackend = switch (builtin.target.os.tag) {
@@ -322,12 +323,15 @@ const LinuxBackend = struct {
         const exe_name = exe_name_buf[0..exe_name_len];
 
         // Read the entire maps file up front, then split by newline.
-        // The maps file is small, a few KB at most.
+        // The limit fits the kernel's default of 65530 mappings at up to 160 bytes a line.
         var reader_buf: [4096]u8 = undefined;
         // /proc/<pid>/maps is a procfs text stream; use the streaming reader
         // rather than positional reads to avoid procfs-specific read quirks.
         var reader = maps_file.readerStreaming(io, &reader_buf);
-        const maps_content = reader.interface.allocRemaining(allocator, .limited(4 * 1024 * 1024)) catch return ProcessError.RegionEnumFailed;
+        const maps_content = reader.interface.allocRemaining(allocator, .limited(10 * 1024 * 1024)) catch |err| return switch (err) {
+            error.StreamTooLong => ProcessError.TooManyRegions,
+            else => ProcessError.RegionEnumFailed,
+        };
         defer allocator.free(maps_content);
 
         var regions: std.ArrayList(Region) = .empty;

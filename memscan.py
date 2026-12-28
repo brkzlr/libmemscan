@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import Generator, Optional
 
+
 def decode(raw_bytes: bytes, errors: str = "strict") -> str:
     return raw_bytes.decode(errors=errors)
 
@@ -77,6 +78,7 @@ class Status(IntEnum):
     POINTER_MAP_WRITE_FAILED = 34
     POINTER_MAP_END = 35
     OPTION_REQUIRES_RESET = 36
+    TOO_MANY_REGIONS = 37
 
 
 class ScanLevel(IntEnum):
@@ -461,23 +463,53 @@ class Libmemscan:
             "lm_update": [ctypes.c_void_p],
             "lm_undo_scan": [ctypes.c_void_p],
             "lm_scan": [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(AbiUserValue), ctypes.POINTER(AbiUserValue)],
-            "lm_pointer_scan": [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.POINTER(AbiPointerScanOptions), ctypes.POINTER(ctypes.c_uint64)],
+            "lm_pointer_scan": [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_char_p,
+                ctypes.POINTER(AbiPointerScanOptions),
+                ctypes.POINTER(ctypes.c_uint64),
+            ],
             "lm_pointer_map_compare": [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint64)],
             "lm_pointer_map_dump_text": [ctypes.c_char_p, ctypes.c_char_p],
             "lm_pointer_map_open": [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)],
             "lm_pointer_map_next": [ctypes.c_void_p, ctypes.POINTER(AbiPointerPathRecord)],
             "lm_match_iterator_open": [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
             "lm_match_iterator_next": [ctypes.c_void_p, ctypes.POINTER(MatchRecord)],
-            "lm_match_iterator_stored_match_bytes": [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)],
+            "lm_match_iterator_stored_match_bytes": [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_size_t),
+            ],
             "lm_remove_region_by_id": [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_bool)],
             "lm_remove_match_by_index": [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_bool)],
             "lm_remove_match_by_address": [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_bool)],
-            "lm_get_region": [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(RegionRecord), ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)],
+            "lm_get_region": [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(RegionRecord),
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_size_t),
+            ],
             "lm_find_match_index_by_address": [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)],
             "lm_get_match": [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(MatchRecord)],
-            "lm_get_stored_match_bytes": [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)],
+            "lm_get_stored_match_bytes": [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_size_t),
+            ],
             "lm_read_bytes_exact": [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t],
-            "lm_read_match_bytes": [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)],
+            "lm_read_match_bytes": [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_size_t),
+            ],
             "lm_write_bytes": [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t],
             "lm_write_value": [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(AbiUserValue)],
             "lm_write_match": [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(AbiUserValue)],
@@ -758,14 +790,9 @@ class Libmemscan:
             raise ValueError("pointer offsets must be non-negative integers")
         if options.max_positive_offset > _MAX_SIZE_T or options.max_negative_offset > _MAX_SIZE_T:
             raise ValueError("pointer offsets must fit in size_t")
-        if options.max_results is not None and (
-            type(options.max_results) is not int
-            or not 0 <= options.max_results <= _MAX_U64
-        ):
+        if options.max_results is not None and (type(options.max_results) is not int or not 0 <= options.max_results <= _MAX_U64):
             raise ValueError("max_results must fit in u64")
-        if options.last_offset is not None and (
-            type(options.last_offset) is not int or not -(1 << 63) <= options.last_offset < 1 << 63
-        ):
+        if options.last_offset is not None and (type(options.last_offset) is not int or not -(1 << 63) <= options.last_offset < 1 << 63):
             raise ValueError("last_offset must fit in i64")
         if type(options.module_base_only) is not bool:
             raise ValueError("module_base_only must be a bool")
@@ -785,9 +812,7 @@ class Libmemscan:
         raw.max_positive_offset = options.max_positive_offset
         raw.max_negative_offset = options.max_negative_offset
         raw.max_results = 0 if options.max_results is None else options.max_results
-        raw.last_offset = (
-            ctypes.pointer(ctypes.c_int64(options.last_offset)) if options.last_offset is not None else None
-        )
+        raw.last_offset = ctypes.pointer(ctypes.c_int64(options.last_offset)) if options.last_offset is not None else None
         return raw
 
     def pointer_scan(self, target_address: int, output_map_path: object, options: PointerScanOptions) -> int:
