@@ -49,6 +49,13 @@ pub const RegionFlags = packed struct(u8) {
     _pad: u3 = 0,
 };
 
+/// A module loaded in the target process.
+pub const ModuleBase = struct {
+    name: []const u8,
+    base: usize,
+    size: usize,
+};
+
 /// A single mappable memory region from the target process.
 /// Owns its `filename` slice, caller must free via the same allocator
 /// that was passed to `readRegions`.
@@ -117,6 +124,13 @@ pub const ProcessHandle = struct {
     /// Caller owns the returned slice and must call `deinit()` on each Region.
     pub fn readRegions(self: *ProcessHandle, allocator: std.mem.Allocator, level: ScanLevel) ProcessError![]Region {
         return self.backend.readRegions(self.io, self.pid, allocator, level);
+    }
+
+    /// Enumerate the loaded ELF and PE images, each up to the end of its anonymous parts like .bss.
+    /// `arena` also keeps the maps content the names borrow from.
+    pub fn readModules(self: *ProcessHandle, arena: std.mem.Allocator) ProcessError![]ModuleBase {
+        if (builtin.target.os.tag != .linux) return &.{};
+        return self.backend.readModules(self.io, self.pid, arena);
     }
 };
 
@@ -307,13 +321,71 @@ const LinuxBackend = struct {
         }
     }
 
-    fn readRegions(self: *LinuxBackend, io: std.Io, pid: std.posix.pid_t, allocator: std.mem.Allocator, level: ScanLevel) ProcessError![]Region {
+    fn readMaps(io: std.Io, pid: std.posix.pid_t, allocator: std.mem.Allocator) ProcessError![]u8 {
         var path_buf: [64]u8 = undefined;
         const maps_path = std.mem.print(&path_buf, "/proc/{d}/maps", .{pid}) catch return ProcessError.RegionEnumFailed;
 
         const maps_file = std.Io.Dir.openFileAbsolute(io, maps_path, .{}) catch return ProcessError.RegionEnumFailed;
         defer maps_file.close(io);
 
+        // Read the entire maps file up front, then split by newline.
+        // The limit fits the kernel's default of 65530 mappings at up to 160 bytes a line.
+        var reader_buf: [4096]u8 = undefined;
+        // /proc/<pid>/maps is a procfs text stream; use the streaming reader
+        // rather than positional reads to avoid procfs-specific read quirks.
+        var reader = maps_file.readerStreaming(io, &reader_buf);
+        return reader.interface.allocRemaining(allocator, .limited(10 * 1024 * 1024)) catch |err| return switch (err) {
+            error.StreamTooLong => ProcessError.TooManyRegions,
+            else => ProcessError.RegionEnumFailed,
+        };
+    }
+
+    fn readModules(self: *LinuxBackend, io: std.Io, pid: std.posix.pid_t, arena: std.mem.Allocator) ProcessError![]ModuleBase {
+        const page_size = std.heap.pageSize();
+        var modules: std.ArrayList(ModuleBase) = .empty;
+        var end: usize = 0;
+        var lines = std.mem.splitScalar(u8, try readMaps(io, pid, arena), '\n');
+        next_line: while (lines.next()) |line| {
+            const parsed = parseMapsLine(line) orelse continue;
+            if (parsed.start < end) continue;
+            // WINE's own files would flood the results with chains no game needs.
+            for ([_][]const u8{ "/wine/x86_64-", "/wine/i386-", "/drive_c/windows/" }) |part| if (std.mem.find(u8, parsed.pathname, part) != null) continue :next_line;
+
+            if (self.detectPeImageSpan(io, parsed, lines.peek())) |span| {
+                end = span.end;
+            } else {
+                // A loaded ELF image has more than one mapping of its file.
+                const next = parseMapsLine(lines.peek() orelse break) orelse continue;
+                if (parsed.offset != 0 or !std.mem.startsWith(u8, parsed.pathname, "/") or !std.mem.eql(u8, next.pathname, parsed.pathname)) continue;
+
+                var buffer: [0x1000]u8 = undefined;
+                const nread = self.read(io, parsed.start, &buffer) catch continue;
+                var reader = std.Io.Reader.fixed(buffer[0..nread]);
+                const header = std.elf.Header.read(&reader) catch continue;
+                if (header.phoff > nread) continue;
+
+                var bias: ?u64 = null;
+                var image_end = parsed.end;
+                var is_loaded = false;
+                var segments = header.iterateProgramHeadersBuffer(buffer[0..nread]);
+                while (segments.next() catch null) |segment| {
+                    if (segment.type != .LOAD) continue;
+                    // Only position dependent images don't start at 0.
+                    if (bias == null) bias = parsed.start -% (segment.vaddr -% segment.offset);
+                    const address = bias.? +% segment.vaddr;
+                    image_end = @max(image_end, address +| segment.memsz);
+                    // A whole file mapped as plain data can end where the last segment does, but that one is writable.
+                    if (!segment.flags.W and parsed.end -% (address +% segment.filesz) < page_size) is_loaded = true;
+                }
+                if (!is_loaded) continue;
+                end = std.mem.alignBackward(usize, image_end +| (page_size - 1), page_size);
+            }
+            modules.append(arena, .{ .name = std.Io.Dir.path.basename(parsed.pathname), .base = parsed.start, .size = end - parsed.start }) catch return ProcessError.RegionEnumFailed;
+        }
+        return modules.items;
+    }
+
+    fn readRegions(self: *LinuxBackend, io: std.Io, pid: std.posix.pid_t, allocator: std.mem.Allocator, level: ScanLevel) ProcessError![]Region {
         // resolve the executable path via /proc/<pid>/exe
         var exe_path_buf: [64]u8 = undefined;
         const exe_link_path = std.mem.print(&exe_path_buf, "/proc/{d}/exe", .{pid}) catch return ProcessError.RegionEnumFailed;
@@ -322,16 +394,7 @@ const LinuxBackend = struct {
         const exe_name_len = std.Io.Dir.readLinkAbsolute(io, exe_link_path, &exe_name_buf) catch 0;
         const exe_name = exe_name_buf[0..exe_name_len];
 
-        // Read the entire maps file up front, then split by newline.
-        // The limit fits the kernel's default of 65530 mappings at up to 160 bytes a line.
-        var reader_buf: [4096]u8 = undefined;
-        // /proc/<pid>/maps is a procfs text stream; use the streaming reader
-        // rather than positional reads to avoid procfs-specific read quirks.
-        var reader = maps_file.readerStreaming(io, &reader_buf);
-        const maps_content = reader.interface.allocRemaining(allocator, .limited(10 * 1024 * 1024)) catch |err| return switch (err) {
-            error.StreamTooLong => ProcessError.TooManyRegions,
-            else => ProcessError.RegionEnumFailed,
-        };
+        const maps_content = try readMaps(io, pid, allocator);
         defer allocator.free(maps_content);
 
         var regions: std.ArrayList(Region) = .empty;
@@ -1016,4 +1079,84 @@ test "[Linux] readRegions: oversized PE mapping requires writable continuation" 
         found += 1;
     }
     try std.testing.expectEqual(3, found);
+}
+
+test "[Linux] readModules: images reach to the end of their anonymous parts" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    const io = std.testing.io;
+    const page_size = std.heap.pageSize();
+    const pid = std.os.linux.getpid();
+
+    var dll_path_buf: [64]u8 = undefined;
+    const dll_path = try std.mem.print(&dll_path_buf, "/tmp/libmemscan-module-test-{d}.dll", .{pid});
+    const dll_file = try createTestPeFile(io, dll_path, page_size);
+    defer dll_file.close(io);
+    defer std.Io.Dir.deleteFileAbsolute(io, dll_path) catch {};
+    const dll_mapping = try mapTestPeImage(dll_file.handle, page_size);
+    defer std.posix.munmap(dll_mapping);
+
+    var wine_dir_buf: [64]u8 = undefined;
+    const wine_dir = try std.mem.print(&wine_dir_buf, "/tmp/libmemscan-module-test-{d}", .{pid});
+    var wine_path_buf: [96]u8 = undefined;
+    const wine_path = try std.mem.print(&wine_path_buf, "{s}/drive_c/windows/wine.dll", .{wine_dir});
+    try std.Io.Dir.cwd().createDirPath(io, std.Io.Dir.path.dirname(wine_path).?);
+    defer std.Io.Dir.cwd().deleteTree(io, wine_dir) catch {};
+    const wine_file = try createTestPeFile(io, wine_path, page_size);
+    defer wine_file.close(io);
+    const wine_mapping = try mapTestPeImage(wine_file.handle, page_size);
+    defer std.posix.munmap(wine_mapping);
+
+    // Two pages of code, a page of .data and two pages of .bss behind it.
+    var image = std.mem.zeroes(extern struct { header: std.elf.Elf64_Ehdr, segments: [2]std.elf.Elf64.Phdr });
+    @memcpy(image.header.e_ident[0..7], "\x7fELF\x02\x01\x01");
+    image.header.e_phoff = @sizeOf(std.elf.Elf64_Ehdr);
+    image.header.e_phnum = 2;
+    image.segments[0].type = .LOAD;
+    image.segments[0].filesz = 2 * page_size;
+    image.segments[0].memsz = 2 * page_size;
+    image.segments[1].type = .LOAD;
+    image.segments[1].flags.W = true;
+    image.segments[1].offset = page_size;
+    image.segments[1].vaddr = 2 * page_size;
+    image.segments[1].filesz = page_size;
+    image.segments[1].memsz = 3 * page_size - 1;
+
+    var elf_path_buf: [64]u8 = undefined;
+    const elf_path = try std.mem.print(&elf_path_buf, "/tmp/libmemscan-module-test-{d}.so", .{pid});
+    const elf_file = try std.Io.Dir.createFileAbsolute(io, elf_path, .{ .read = true, .truncate = true });
+    defer elf_file.close(io);
+    defer std.Io.Dir.deleteFileAbsolute(io, elf_path) catch {};
+    try elf_file.writePositionalAll(io, std.mem.asBytes(&image), 0);
+    try elf_file.writePositionalAll(io, &.{0}, 3 * page_size - 1);
+
+    // The image and behind it the whole file twice as plain data, which ends where the last segment would.
+    const mapping = try std.posix.mmap(null, 11 * page_size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(mapping);
+    for ([_][3]usize{ .{ 0, 2, 0 }, .{ 2, 1, 1 }, .{ 5, 3, 0 }, .{ 8, 3, 0 } }) |part| {
+        _ = try std.posix.mmap(@alignCast(mapping.ptr + part[0] * page_size), part[1] * page_size, .{ .READ = true, .WRITE = part[2] != 0 }, .{ .TYPE = .PRIVATE, .FIXED = true }, elf_file.handle, part[2] * page_size);
+    }
+
+    var handle = ProcessHandle.attach(io, pid) catch |err| switch (err) {
+        ProcessError.AttachFailed => return error.SkipZigTest,
+        else => return err,
+    };
+    defer handle.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var found: u32 = 0;
+    for (try handle.readModules(arena.allocator())) |module| {
+        try std.testing.expect(!std.mem.eql(u8, module.name, "wine.dll"));
+        if (std.mem.eql(u8, module.name, std.Io.Dir.path.basename(dll_path))) {
+            try std.testing.expectEqual(@intFromPtr(dll_mapping.ptr), module.base);
+            try std.testing.expectEqual(3 * page_size, module.size);
+            found += 1;
+        } else if (std.mem.eql(u8, module.name, std.Io.Dir.path.basename(elf_path))) {
+            try std.testing.expectEqual(@intFromPtr(mapping.ptr), module.base);
+            try std.testing.expectEqual(5 * page_size, module.size);
+            found += 1;
+        }
+    }
+    try std.testing.expectEqual(2, found);
 }

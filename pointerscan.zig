@@ -34,11 +34,7 @@ pub const PointerScanError = error{
     OutOfMemory,
 };
 
-pub const ModuleBase = struct {
-    name: []const u8,
-    base: usize,
-    size: usize,
-};
+pub const ModuleBase = process.ModuleBase;
 
 pub const PointerEntry = struct {
     address: usize, // Where was this pointer found?
@@ -280,9 +276,9 @@ pub fn appendEntriesFromChunk(
     return scan_advance;
 }
 
-/// Returns module bases whose names borrow from `regions`.
+/// Returns `images` followed by the modules of the regions outside of them, names borrow from both.
 /// Caller owns the returned slice.
-pub fn moduleBasesFromRegions(allocator: Allocator, regions: []const process.Region) PointerScanError![]ModuleBase {
+pub fn moduleBasesFromRegions(allocator: Allocator, images: []const ModuleBase, regions: []const process.Region) PointerScanError![]ModuleBase {
     const ModuleIdentity = struct {
         filename: []const u8,
         load_addr: usize,
@@ -294,9 +290,10 @@ pub fn moduleBasesFromRegions(allocator: Allocator, regions: []const process.Reg
     var identities: std.ArrayList(ModuleIdentity) = .empty;
     defer identities.deinit(allocator);
 
-    for (regions) |region| {
+    next_region: for (regions) |region| {
         if (!region.flags.read or region.filename.len == 0) continue;
         if (region.kind != .EXE and region.kind != .CODE) continue;
+        for (images) |image| if (region.start -% image.base < image.size) continue :next_region;
 
         const region_end = region.start +| region.size;
         if (region_end <= region.load_addr) continue;
@@ -339,6 +336,7 @@ pub fn moduleBasesFromRegions(allocator: Allocator, regions: []const process.Reg
         }
     }
 
+    modules.insertSlice(allocator, 0, images) catch return PointerScanError.OutOfMemory;
     return modules.toOwnedSlice(allocator) catch return PointerScanError.OutOfMemory;
 }
 
@@ -1176,18 +1174,23 @@ test "moduleBasesFromRegions: groups readable module regions by image load" {
         .{ .start = 0x8000, .size = 0x100, .kind = .CODE, .flags = test_unreadable_flags, .load_addr = 0x8000, .id = 8, .filename = "/lib/hidden" },
         .{ .start = 0x9000, .size = 0, .kind = .CODE, .flags = test_readable_flags, .load_addr = 0x9000, .id = 9, .filename = "/lib/empty" },
         .{ .start = 0xA000, .size = 0x100, .kind = .CODE, .flags = test_readable_flags, .load_addr = 0xA200, .id = 10, .filename = "/lib/bad-load" },
+        .{ .start = 0xB000, .size = 0x100, .kind = .CODE, .flags = test_readable_flags, .load_addr = 0xB000, .id = 11, .filename = "/lib/image" },
     };
+    const images = [_]ModuleBase{.{ .name = "image", .base = 0xB000, .size = 0x900 }};
 
-    const modules = try moduleBasesFromRegions(std.testing.allocator, &regions);
+    const modules = try moduleBasesFromRegions(std.testing.allocator, &images, &regions);
     defer std.testing.allocator.free(modules);
 
-    try std.testing.expectEqual(2, modules.len);
-    try std.testing.expectEqualStrings("game", modules[0].name);
-    try std.testing.expectEqual(0x1000, modules[0].base);
-    try std.testing.expectEqual(0x1900, modules[0].size);
-    try std.testing.expectEqualStrings("foo", modules[1].name);
-    try std.testing.expectEqual(0x5000, modules[1].base);
-    try std.testing.expectEqual(0x200, modules[1].size);
+    try std.testing.expectEqual(3, modules.len);
+    try std.testing.expectEqualStrings("image", modules[0].name);
+    try std.testing.expectEqual(0xB000, modules[0].base);
+    try std.testing.expectEqual(0x900, modules[0].size);
+    try std.testing.expectEqualStrings("game", modules[1].name);
+    try std.testing.expectEqual(0x1000, modules[1].base);
+    try std.testing.expectEqual(0x1900, modules[1].size);
+    try std.testing.expectEqualStrings("foo", modules[2].name);
+    try std.testing.expectEqual(0x5000, modules[2].base);
+    try std.testing.expectEqual(0x200, modules[2].size);
 }
 
 test "ValidPointerValueRanges: merges ranges and checks containment" {

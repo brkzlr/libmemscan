@@ -435,6 +435,10 @@ pub const Scanner = struct {
         const handle = &self.process_handle.?;
         const max_read_size = try options.maxChunkReadSize();
 
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const images = handle.readModules(arena.allocator()) catch &.{};
+
         const output_map_file = std.Io.Dir.createFileAbsolute(self.io, output_map_path, .{
             .read = true,
             .truncate = true,
@@ -499,8 +503,7 @@ pub const Scanner = struct {
         var index = pointerscan.PointerReverseIndex.fromOwnedEntries(self.allocator, owned_entries);
         defer index.deinit();
 
-        const modules = try pointerscan.moduleBasesFromRegions(self.allocator, self.regions);
-        defer self.allocator.free(modules);
+        const modules = try pointerscan.moduleBasesFromRegions(arena.allocator(), images, self.regions);
 
         output_file_owned = false;
         var map_writer = try pointerscan.PointerMapWriter.init(self.io, output_map_file, options.pointer_width, modules);
